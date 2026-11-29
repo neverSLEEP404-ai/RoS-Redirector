@@ -1,7 +1,6 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <WebKit/WebKit.h>
-#import <UIKit/UIKit.h>
 #import "fishhook.h"
 #import <arpa/inet.h>
 #import <netdb.h>
@@ -90,7 +89,7 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
 }
 @end
 
-// ៤. Hook WKWebView (Framework ថ្មី)
+// ៤. Hook WKWebView
 @implementation WKWebView (Redirector)
 + (void)load {
     static dispatch_once_t onceToken;
@@ -104,7 +103,7 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
     });
 }
 - (WKNavigation *)redirect_loadRequest:(NSURLRequest *)request {
-    sendLogToServer(@"WKWebView_RAW", request.URL.absoluteString); // បង្ហាញរាល់ URL ទាំងអស់
+    sendLogToServer(@"WKWebView_RAW", request.URL.absoluteString);
     NSURL *originalURL = request.URL;
     if (originalURL && isGameDomain(originalURL.host)) {
         NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
@@ -116,38 +115,6 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
         return [self redirect_loadRequest:newRequest];
     }
     return [self redirect_loadRequest:request];
-}
-@end
-
-// ៥. Hook UIWebView (Framework ចាស់)
-@interface UIWebView (Redirector)
-@end
-@implementation UIWebView (Redirector)
-+ (void)load {
-    static dispatch_once_t onceToken;
-    dispatch_once(&onceToken, ^{
-        Class class = [self class];
-        SEL originalSelector = @selector(loadRequest:);
-        SEL swizzledSelector = @selector(redirect_loadRequest:);
-        Method originalMethod = class_getInstanceMethod(class, originalSelector);
-        Method swizzledMethod = class_getInstanceMethod(class, swizzledSelector);
-        method_exchangeImplementations(originalMethod, swizzledMethod);
-    });
-}
-- (void)redirect_loadRequest:(NSURLRequest *)request {
-    sendLogToServer(@"UIWebView_RAW", request.URL.absoluteString); // បង្ហាញរាល់ URL ទាំងអស់
-    NSURL *originalURL = request.URL;
-    if (originalURL && isGameDomain(originalURL.host)) {
-        NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
-        components.host = customIP;
-        if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
-        NSMutableURLRequest *newRequest = [request mutableCopy];
-        newRequest.URL = components.URL;
-        sendLogToServer(@"UIWebView", originalURL.absoluteString);
-        [self redirect_loadRequest:newRequest];
-        return;
-    }
-    [self redirect_loadRequest:request];
 }
 @end
 
