@@ -24,10 +24,25 @@ void sendLogToServer(NSString *type, NSString *data) {
 
 BOOL isGameDomain(NSString *host) {
     if (!host) return NO;
-    return [host containsString:@"mirae-labs.com"] || 
-           [host containsString:@"roslegacy.net"] || 
-           [host containsString:@"roskhmer.net"] ||
-           [host containsString:@"net.roskhmer.net"];
+    NSString *h = [host lowercaseString];
+    return [h containsString:@"mirae-labs.com"] || 
+           [h containsString:@"roslegacy.net"] || 
+           [h containsString:@"roskhmer.net"] ||
+           [h containsString:@"netease.com"] ||
+           [h containsString:@"easebar.com"] ||
+           [h containsString:@"163.com"] ||
+           [h containsString:@"h45na"];
+}
+
+static BOOL isExternalIPv4(struct in_addr addr) {
+    uint32_t ip = ntohl(addr.s_addr);
+    if (ip == 0) return NO;                            // 0.0.0.0
+    if ((ip >> 24) == 127) return NO;                  // 127.0.0.0/8
+    if ((ip >> 16) == ((192 << 8) | 168)) return NO;   // 192.168.0.0/16
+    if ((ip >> 24) == 10) return NO;                   // 10.0.0.0/8
+    if ((ip >> 20) == ((172 << 4) | 1)) return NO;     // 172.16.0.0/12
+    if ((ip >> 16) == ((169 << 8) | 254)) return NO;   // 169.254.0.0/16
+    return YES;
 }
 
 // ១. Hook getaddrinfo (DNS)
@@ -43,25 +58,57 @@ int my_getaddrinfo(const char *nodename, const char *servname, const struct addr
     return orig_getaddrinfo(nodename, servname, hints, res);
 }
 
-// ២. Hook connect (UDP Game Server)
+// ២. Hook connect (TCP/UDP Game Server)
 int (*orig_connect)(int socket, const struct sockaddr *address, socklen_t address_len);
 int my_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
     if (address && address->sa_family == AF_INET) {
         struct sockaddr_in *addr_in = (struct sockaddr_in *)address;
         int port = ntohs(addr_in->sin_port);
         
-        if (port == 20013 || port == 20015) {
+        if (port != 53 && port != 80 && port != 443 && isExternalIPv4(addr_in->sin_addr)) {
+            char origIP[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &addr_in->sin_addr, origIP, sizeof(origIP));
+            
             struct sockaddr_in new_addr = *addr_in;
             inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr);
-            new_addr.sin_port = htons(customUDPPort);
-            sendLogToServer(@"CONNECT", [NSString stringWithFormat:@"Port %d -> %d", port, customUDPPort]);
+            int targetPort = (port == 20015) ? 20015 : customUDPPort;
+            new_addr.sin_port = htons(targetPort);
+            
+            sendLogToServer(@"CONNECT", [NSString stringWithFormat:@"%s:%d -> port %d", origIP, port, targetPort]);
             return orig_connect(socket, (const struct sockaddr *)&new_addr, sizeof(new_addr));
         }
     }
     return orig_connect(socket, address, address_len);
 }
 
-// ៣. Hook NSURLSession
+// ៣. Hook sendto (UDP Unconnected Packets)
+ssize_t (*orig_sendto)(int socket, const void *buffer, size_t length, int flags, const struct sockaddr *dest_addr, socklen_t dest_len);
+ssize_t my_sendto(int socket, const void *buffer, size_t length, int flags, const struct sockaddr *dest_addr, socklen_t dest_len) {
+    if (dest_addr && dest_addr->sa_family == AF_INET) {
+        struct sockaddr_in *addr_in = (struct sockaddr_in *)dest_addr;
+        int port = ntohs(addr_in->sin_port);
+        
+        if (port != 53 && port != 80 && port != 443 && isExternalIPv4(addr_in->sin_addr)) {
+            char origIP[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &addr_in->sin_addr, origIP, sizeof(origIP));
+            
+            struct sockaddr_in new_addr = *addr_in;
+            inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr);
+            int targetPort = (port == 20015) ? 20015 : customUDPPort;
+            new_addr.sin_port = htons(targetPort);
+            
+            static int lastLoggedPort = -1;
+            if (lastLoggedPort != port) {
+                lastLoggedPort = port;
+                sendLogToServer(@"SENDTO", [NSString stringWithFormat:@"%s:%d -> port %d", origIP, port, targetPort]);
+            }
+            return orig_sendto(socket, buffer, length, flags, (const struct sockaddr *)&new_addr, sizeof(new_addr));
+        }
+    }
+    return orig_sendto(socket, buffer, length, flags, dest_addr, dest_len);
+}
+
+// ៤. Hook NSURLSession
 @implementation NSURLSession (Redirector)
 + (void)load {
     static dispatch_once_t onceToken;
@@ -89,7 +136,7 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
 }
 @end
 
-// ៤. Hook WKWebView
+// ៥. Hook WKWebView
 @implementation WKWebView (Redirector)
 + (void)load {
     static dispatch_once_t onceToken;
@@ -121,8 +168,9 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
 __attribute__((constructor))
 static void initialize_redirector() {
     struct rebinding rebindings[] = {
-        {"getaddrinfo", my_getaddrinfo, (void *)&orig_getaddrinfo},
-        {"connect", my_connect, (void *)&orig_connect}
+        {"getaddrinfo", (void *)my_getaddrinfo, (void **)&orig_getaddrinfo},
+        {"connect", (void *)my_connect, (void **)&orig_connect},
+        {"sendto", (void *)my_sendto, (void **)&orig_sendto}
     };
-    rebind_symbols(rebindings, 2);
+    rebind_symbols(rebindings, 3);
 }
