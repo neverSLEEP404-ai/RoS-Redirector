@@ -21,7 +21,7 @@ static void loadConfig() {
             NSLog(@"[Redirector] Loaded Config: IP=%@, UDP=%d", customIP, customUDPPort);
         }
     } else {
-        customIP = @"127.0.0.1"; // ដាក់ IP របស់អ្នកនៅទីនេះ បើគ្មាន File
+        customIP = @"192.168.1.241"; // ដាក់ IP របស់អ្នកនៅទីនេះ បើគ្មាន File
         NSLog(@"[Redirector] No config found. Using default: %@", customIP);
     }
 }
