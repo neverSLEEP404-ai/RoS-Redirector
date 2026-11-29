@@ -10,23 +10,22 @@ jobs:
     - name: Checkout Code
       uses: actions/checkout@v4
 
-    - name: Setup Theos and ldid
+    - name: Download ldid
       run: |
-        export THEOS=$HOME/theos
-        git clone --recursive https://github.com/theos/theos.git $THEOS
-        
-        # ទាញយក ldid សម្រាប់ធ្វើ Sign
         curl -sL https://github.com/ProcursusTeam/ldid/releases/download/v2.1.5-procursus7/ldid_macosx_x86_64 -o /usr/local/bin/ldid
         chmod +x /usr/local/bin/ldid
-        
-        echo "THEOS=$THEOS" >> $GITHUB_ENV
 
-    - name: Build Dylib
+    - name: Build Dylib using Clang
       run: |
-        make
+        # យកទីតាំង iOS SDK
+        SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+        # Compile ទៅជា .dylib
+        clang -dynamiclib -arch arm64 -miphoneos-version-min=14.0 -isysroot $SDK_PATH -framework Foundation Redirector.m fishhook.c -o Redirector.dylib
+        # Sign ដើម្បីឱ្យ iOS អានវាបាន
+        ldid -S Redirector.dylib
 
     - name: Upload Dylib
       uses: actions/upload-artifact@v4
       with:
         name: Redirector-Dylib
-        path: "**/*.dylib"
+        path: Redirector.dylib
