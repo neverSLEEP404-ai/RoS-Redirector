@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
 #import <WebKit/WebKit.h>
+#import <UIKit/UIKit.h>
 #import "fishhook.h"
 #import <arpa/inet.h>
 #import <netdb.h>
@@ -9,7 +10,6 @@
 static NSString *customIP = @"192.168.1.241"; // IP កុំព្យូទ័ររបស់អ្នក
 static int customUDPPort = 20013;
 
-// មុខងារសម្រាប់ផ្ញើ Log ទៅកាន់ Python Server
 void sendLogToServer(NSString *type, NSString *data) {
     if (!data || [data containsString:customIP]) return;
     
@@ -23,10 +23,12 @@ void sendLogToServer(NSString *type, NSString *data) {
     }
 }
 
-// មុខងារពិនិត្យថាតើ Domain នេះជារបស់ហ្គេមឬអត់ (កំណត់តែ ២ ប៉ុណ្ណោះ)
 BOOL isGameDomain(NSString *host) {
     if (!host) return NO;
-    return [host containsString:@"mirae-labs.com"] || [host containsString:@"roslegacy.net"] || [host containsString:@"roskhmer.net"] || [host containsString:@"net.roskhmer.net"];
+    return [host containsString:@"mirae-labs.com"] || 
+           [host containsString:@"roslegacy.net"] || 
+           [host containsString:@"roskhmer.net"] ||
+           [host containsString:@"net.roskhmer.net"];
 }
 
 // ១. Hook getaddrinfo (DNS)
@@ -73,15 +75,12 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
         method_exchangeImplementations(originalMethod, swizzledMethod);
     });
 }
-
 - (NSURLSessionDataTask *)redirect_dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler {
     NSURL *originalURL = request.URL;
     if (originalURL && isGameDomain(originalURL.host)) {
         NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
         components.host = customIP;
-        if ([components.scheme isEqualToString:@"https"]) {
-            components.scheme = @"http"; 
-        }
+        if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
         NSMutableURLRequest *newRequest = [request mutableCopy];
         newRequest.URL = components.URL;
         sendLogToServer(@"NSURLSession", originalURL.absoluteString);
@@ -91,7 +90,7 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
 }
 @end
 
-// ៤. Hook WKWebView
+// ៤. Hook WKWebView (Framework ថ្មី)
 @implementation WKWebView (Redirector)
 + (void)load {
     static dispatch_once_t onceToken;
@@ -104,21 +103,51 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
         method_exchangeImplementations(originalMethod, swizzledMethod);
     });
 }
-
 - (WKNavigation *)redirect_loadRequest:(NSURLRequest *)request {
+    sendLogToServer(@"WKWebView_RAW", request.URL.absoluteString); // បង្ហាញរាល់ URL ទាំងអស់
     NSURL *originalURL = request.URL;
     if (originalURL && isGameDomain(originalURL.host)) {
         NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
         components.host = customIP;
-        if ([components.scheme isEqualToString:@"https"]) {
-            components.scheme = @"http";
-        }
+        if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
         NSMutableURLRequest *newRequest = [request mutableCopy];
         newRequest.URL = components.URL;
         sendLogToServer(@"WKWebView", originalURL.absoluteString);
         return [self redirect_loadRequest:newRequest];
     }
     return [self redirect_loadRequest:request];
+}
+@end
+
+// ៥. Hook UIWebView (Framework ចាស់)
+@interface UIWebView (Redirector)
+@end
+@implementation UIWebView (Redirector)
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class class = [self class];
+        SEL originalSelector = @selector(loadRequest:);
+        SEL swizzledSelector = @selector(redirect_loadRequest:);
+        Method originalMethod = class_getInstanceMethod(class, originalSelector);
+        Method swizzledMethod = class_getInstanceMethod(class, swizzledSelector);
+        method_exchangeImplementations(originalMethod, swizzledMethod);
+    });
+}
+- (void)redirect_loadRequest:(NSURLRequest *)request {
+    sendLogToServer(@"UIWebView_RAW", request.URL.absoluteString); // បង្ហាញរាល់ URL ទាំងអស់
+    NSURL *originalURL = request.URL;
+    if (originalURL && isGameDomain(originalURL.host)) {
+        NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
+        components.host = customIP;
+        if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
+        NSMutableURLRequest *newRequest = [request mutableCopy];
+        newRequest.URL = components.URL;
+        sendLogToServer(@"UIWebView", originalURL.absoluteString);
+        [self redirect_loadRequest:newRequest];
+        return;
+    }
+    [self redirect_loadRequest:request];
 }
 @end
 
@@ -129,5 +158,4 @@ static void initialize_redirector() {
         {"connect", my_connect, (void *)&orig_connect}
     };
     rebind_symbols(rebindings, 2);
-    NSLog(@"[Redirector] Safe Network Redirector (Mirae & Roslegacy Only) Injected!");
 }
