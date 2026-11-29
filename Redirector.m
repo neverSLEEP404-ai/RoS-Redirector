@@ -1,45 +1,48 @@
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <WebKit/WebKit.h>
 #import "fishhook.h"
 #import <arpa/inet.h>
 #import <netdb.h>
+#import <sys/socket.h>
 
-static NSString *customIP = nil;
+static NSString *customIP = @"192.168.1.241"; // IP កុំព្យូទ័ររបស់អ្នក
 static int customUDPPort = 20013;
 
-// ១. អាន Config ពី Documents Folder
-static void loadConfig() {
-    NSString *documentsPath = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
-    NSString *configPath = [documentsPath stringByAppendingPathComponent:@"redirect_config.json"];
+// មុខងារសម្រាប់ផ្ញើ Log ទៅកាន់ Python Server
+void sendLogToServer(NSString *type, NSString *data) {
+    if (!data || [data containsString:customIP]) return;
     
-    if ([[NSFileManager defaultManager] fileExistsAtPath:configPath]) {
-        NSData *data = [NSData dataWithContentsOfFile:configPath];
-        NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
-        if (json) {
-            customIP = json[@"ip"];
-            customUDPPort = [json[@"udp_port"] intValue];
-            NSLog(@"[Redirector] Loaded Config: IP=%@, UDP=%d", customIP, customUDPPort);
-        }
-    } else {
-        customIP = @"192.168.1.241"; // ដាក់ IP របស់អ្នកនៅទីនេះ បើគ្មាន File
-        NSLog(@"[Redirector] No config found. Using default: %@", customIP);
+    NSString *encodedData = [data stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    NSString *logUrlStr = [NSString stringWithFormat:@"http://%@/log?type=%@&data=%@", customIP, type, encodedData];
+    NSURL *logUrl = [NSURL URLWithString:logUrlStr];
+    
+    if (logUrl) {
+        NSURLSessionDataTask *task = [[NSURLSession sharedSession] dataTaskWithURL:logUrl];
+        [task resume];
     }
 }
 
-// ២. Hook getaddrinfo (សម្រាប់ប្តូរ Domain ទៅ IP)
+// មុខងារពិនិត្យថាតើ Domain នេះជារបស់ហ្គេមឬអត់ (កំណត់តែ ២ ប៉ុណ្ណោះ)
+BOOL isGameDomain(NSString *host) {
+    if (!host) return NO;
+    return [host containsString:@"mirae-labs.com"] || [host containsString:@"roslegacy.net"];
+}
+
+// ១. Hook getaddrinfo (DNS)
 int (*orig_getaddrinfo)(const char *nodename, const char *servname, const struct addrinfo *hints, struct addrinfo **res);
 int my_getaddrinfo(const char *nodename, const char *servname, const struct addrinfo *hints, struct addrinfo **res) {
     if (nodename && customIP) {
         NSString *nodeStr = [NSString stringWithUTF8String:nodename];
-        if ([nodeStr containsString:@"roslegacy.net"]) {
-            NSLog(@"[Redirector] Intercepted getaddrinfo: %@ -> %@", nodeStr, customIP);
+        if (isGameDomain(nodeStr)) {
+            sendLogToServer(@"DNS", nodeStr);
             return orig_getaddrinfo([customIP UTF8String], servname, hints, res);
         }
     }
     return orig_getaddrinfo(nodename, servname, hints, res);
 }
 
-// ៣. Hook connect (សម្រាប់ប្តូរ IP និង Port)
+// ២. Hook connect (UDP Game Server)
 int (*orig_connect)(int socket, const struct sockaddr *address, socklen_t address_len);
 int my_connect(int socket, const struct sockaddr *address, socklen_t address_len) {
     if (address && address->sa_family == AF_INET) {
@@ -50,14 +53,14 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
             struct sockaddr_in new_addr = *addr_in;
             inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr);
             new_addr.sin_port = htons(customUDPPort);
-            NSLog(@"[Redirector] Intercepted connect: Port %d -> %@:%d", port, customIP, customUDPPort);
+            sendLogToServer(@"CONNECT", [NSString stringWithFormat:@"Port %d -> %d", port, customUDPPort]);
             return orig_connect(socket, (const struct sockaddr *)&new_addr, sizeof(new_addr));
         }
     }
     return orig_connect(socket, address, address_len);
 }
 
-// ៤. Hook NSURLSession (សម្រាប់ HTTP/HTTPS)
+// ៣. Hook NSURLSession
 @implementation NSURLSession (Redirector)
 + (void)load {
     static dispatch_once_t onceToken;
@@ -65,7 +68,6 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
         Class class = [self class];
         SEL originalSelector = @selector(dataTaskWithRequest:completionHandler:);
         SEL swizzledSelector = @selector(redirect_dataTaskWithRequest:completionHandler:);
-        
         Method originalMethod = class_getInstanceMethod(class, originalSelector);
         Method swizzledMethod = class_getInstanceMethod(class, swizzledSelector);
         method_exchangeImplementations(originalMethod, swizzledMethod);
@@ -74,28 +76,58 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
 
 - (NSURLSessionDataTask *)redirect_dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler {
     NSURL *originalURL = request.URL;
-    if (originalURL && customIP) {
+    if (originalURL && isGameDomain(originalURL.host)) {
         NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
-        components.host = customIP; // ប្តូរទៅ IP របស់អ្នក
-        
+        components.host = customIP;
+        if ([components.scheme isEqualToString:@"https"]) {
+            components.scheme = @"http"; 
+        }
         NSMutableURLRequest *newRequest = [request mutableCopy];
         newRequest.URL = components.URL;
-        NSLog(@"[Redirector] Swizzled NSURLSession: %@ -> %@", originalURL.absoluteString, newRequest.URL.absoluteString);
-        
+        sendLogToServer(@"NSURLSession", originalURL.absoluteString);
         return [self redirect_dataTaskWithRequest:newRequest completionHandler:completionHandler];
     }
     return [self redirect_dataTaskWithRequest:request completionHandler:completionHandler];
 }
 @end
 
-// ៥. Constructor ពេល Dylib ត្រូវ Load
+// ៤. Hook WKWebView
+@implementation WKWebView (Redirector)
++ (void)load {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        Class class = [self class];
+        SEL originalSelector = @selector(loadRequest:);
+        SEL swizzledSelector = @selector(redirect_loadRequest:);
+        Method originalMethod = class_getInstanceMethod(class, originalSelector);
+        Method swizzledMethod = class_getInstanceMethod(class, swizzledSelector);
+        method_exchangeImplementations(originalMethod, swizzledMethod);
+    });
+}
+
+- (WKNavigation *)redirect_loadRequest:(NSURLRequest *)request {
+    NSURL *originalURL = request.URL;
+    if (originalURL && isGameDomain(originalURL.host)) {
+        NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
+        components.host = customIP;
+        if ([components.scheme isEqualToString:@"https"]) {
+            components.scheme = @"http";
+        }
+        NSMutableURLRequest *newRequest = [request mutableCopy];
+        newRequest.URL = components.URL;
+        sendLogToServer(@"WKWebView", originalURL.absoluteString);
+        return [self redirect_loadRequest:newRequest];
+    }
+    return [self redirect_loadRequest:request];
+}
+@end
+
 __attribute__((constructor))
 static void initialize_redirector() {
-    loadConfig();
     struct rebinding rebindings[] = {
         {"getaddrinfo", my_getaddrinfo, (void *)&orig_getaddrinfo},
         {"connect", my_connect, (void *)&orig_connect}
     };
     rebind_symbols(rebindings, 2);
-    NSLog(@"[Redirector] Injected and hooked successfully!");
+    NSLog(@"[Redirector] Safe Network Redirector (Mirae & Roslegacy Only) Injected!");
 }
