@@ -26,7 +26,7 @@ void sendLogToServer(NSString *type, NSString *data) {
 // មុខងារពិនិត្យថាតើ Domain នេះជារបស់ហ្គេមឬអត់ (កំណត់តែ ២ ប៉ុណ្ណោះ)
 BOOL isGameDomain(NSString *host) {
     if (!host) return NO;
-    return [host containsString:@"mirae-labs.com"] || [host containsString:@"roslegacy.net"];
+    return [host containsString:@"mirae-labs.com"] || [host containsString:@"roslegacy.net"] || [host containsString:@"roskhmer.net"] || [host containsString:@"net.roskhmer.net"];
 }
 
 // ១. Hook getaddrinfo (DNS)
