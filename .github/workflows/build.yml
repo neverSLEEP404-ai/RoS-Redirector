@@ -20,7 +20,7 @@ jobs:
         # យកទីតាំង iOS SDK
         SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
         # Compile ទៅជា .dylib
-        clang -dynamiclib -arch arm64 -miphoneos-version-min=14.0 -isysroot $SDK_PATH -framework Foundation Redirector.m fishhook.c -o Redirector.dylib
+                clang -dynamiclib -arch arm64 -miphoneos-version-min=14.0 -isysroot $SDK_PATH -framework Foundation -framework WebKit Redirector.m fishhook.c -o Redirector.dylib
         # Sign ដើម្បីឱ្យ iOS អានវាបាន
         ldid -S Redirector.dylib
 
