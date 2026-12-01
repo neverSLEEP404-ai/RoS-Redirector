@@ -7,13 +7,15 @@
 #import <sys/socket.h>
 
 static NSString *customIP = @"192.168.1.241"; // IP កុំព្យូទ័ររបស់អ្នក
-static int customUDPPort = 20013;
+static int customHTTPPort = 8000;             // Port របស់ web_stub.py
+static int customUDPPort = 20013;             // Port របស់ LoginApp/Game Server
 
 void sendLogToServer(NSString *type, NSString *data) {
     if (!data || [data containsString:customIP]) return;
     
     NSString *encodedData = [data stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
-    NSString *logUrlStr = [NSString stringWithFormat:@"http://%@/log?type=%@&data=%@", customIP, type, encodedData];
+    // បញ្ជូន Log ទៅ Port 8000
+    NSString *logUrlStr = [NSString stringWithFormat:@"http://%@:%d/log?type=%@&data=%@", customIP, customHTTPPort, type, encodedData];
     NSURL *logUrl = [NSURL URLWithString:logUrlStr];
     
     if (logUrl) {
@@ -65,16 +67,18 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
         struct sockaddr_in *addr_in = (struct sockaddr_in *)address;
         int port = ntohs(addr_in->sin_port);
         
+        // បង្វែរតែ IP ខាងក្រៅ (មិនប៉ះពាល់ 192.168.1.241 របស់យើងទេ)
         if (port != 53 && port != 80 && port != 443 && isExternalIPv4(addr_in->sin_addr)) {
             char origIP[INET_ADDRSTRLEN] = {0};
             inet_ntop(AF_INET, &addr_in->sin_addr, origIP, sizeof(origIP));
             
             struct sockaddr_in new_addr = *addr_in;
             inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr);
-            int targetPort = (port == 20015) ? 20015 : customUDPPort;
+            // រក្សា Port ដើមប្រសិនបើវាជា Port របស់ Emulator ឬប្តូរទៅ customUDPPort
+            int targetPort = (port >= 20000 && port <= 20020) ? port : customUDPPort;
             new_addr.sin_port = htons(targetPort);
             
-            sendLogToServer(@"CONNECT", [NSString stringWithFormat:@"%s:%d -> port %d", origIP, port, targetPort]);
+            sendLogToServer(@"CONNECT", [NSString stringWithFormat:@"%s:%d -> %@:%d", origIP, port, customIP, targetPort]);
             return orig_connect(socket, (const struct sockaddr *)&new_addr, sizeof(new_addr));
         }
     }
@@ -94,13 +98,13 @@ ssize_t my_sendto(int socket, const void *buffer, size_t length, int flags, cons
             
             struct sockaddr_in new_addr = *addr_in;
             inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr);
-            int targetPort = (port == 20015) ? 20015 : customUDPPort;
+            int targetPort = (port >= 20000 && port <= 20020) ? port : customUDPPort;
             new_addr.sin_port = htons(targetPort);
             
             static int lastLoggedPort = -1;
             if (lastLoggedPort != port) {
                 lastLoggedPort = port;
-                sendLogToServer(@"SENDTO", [NSString stringWithFormat:@"%s:%d -> port %d", origIP, port, targetPort]);
+                sendLogToServer(@"SENDTO", [NSString stringWithFormat:@"%s:%d -> %@:%d", origIP, port, customIP, targetPort]);
             }
             return orig_sendto(socket, buffer, length, flags, (const struct sockaddr *)&new_addr, sizeof(new_addr));
         }
@@ -126,6 +130,7 @@ ssize_t my_sendto(int socket, const void *buffer, size_t length, int flags, cons
     if (originalURL && isGameDomain(originalURL.host)) {
         NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
         components.host = customIP;
+        components.port = @(customHTTPPort); // កំណត់ Port 8000
         if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
         NSMutableURLRequest *newRequest = [request mutableCopy];
         newRequest.URL = components.URL;
@@ -155,6 +160,7 @@ ssize_t my_sendto(int socket, const void *buffer, size_t length, int flags, cons
     if (originalURL && isGameDomain(originalURL.host)) {
         NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
         components.host = customIP;
+        components.port = @(customHTTPPort); // កំណត់ Port 8000
         if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
         NSMutableURLRequest *newRequest = [request mutableCopy];
         newRequest.URL = components.URL;
