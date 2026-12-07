@@ -7,17 +7,13 @@
 #import <sys/socket.h>
 
 static NSString *customIP = @"192.168.1.241"; // IP កុំព្យូទ័ររបស់អ្នក
-static int customHTTPPort = 8000;             // Port របស់ web_stub.py
-static int customUDPPort = 20013;             // Port របស់ LoginApp/Game Server
-static NSString *legacyLoginIP = @"172.65.54.209"; // Observed in pyerr.log
-static int legacyLoginPort = 19002;
+static int customUDPPort = 20013;
 
 void sendLogToServer(NSString *type, NSString *data) {
     if (!data || [data containsString:customIP]) return;
     
     NSString *encodedData = [data stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
-    // បញ្ជូន Log ទៅ Port 8000
-    NSString *logUrlStr = [NSString stringWithFormat:@"http://%@:%d/log?type=%@&data=%@", customIP, customHTTPPort, type, encodedData];
+    NSString *logUrlStr = [NSString stringWithFormat:@"http://%@/log?type=%@&data=%@", customIP, type, encodedData];
     NSURL *logUrl = [NSURL URLWithString:logUrlStr];
     
     if (logUrl) {
@@ -38,33 +34,15 @@ BOOL isGameDomain(NSString *host) {
            [h containsString:@"h45na"];
 }
 
-static BOOL isLegacyLoginAddress(struct in_addr addr) {
-    struct in_addr observed = {0};
-    if (inet_pton(AF_INET, legacyLoginIP.UTF8String, &observed) != 1) return NO;
-    return addr.s_addr == observed.s_addr;
-}
-
-static int localPortForLegacyGamePort(int remotePort) {
-    if (remotePort == legacyLoginPort) return customUDPPort;
-    if (remotePort >= 20000 && remotePort <= 20020) return remotePort;
-    return 0;
-}
-
-static BOOL shouldRedirectURL(NSURL *url) {
-    if (!url || !url.host) return NO;
-    if (isGameDomain(url.host)) return YES;
-    if (![url.host isEqualToString:legacyLoginIP]) return NO;
-    NSString *path = url.path.lowercaseString;
-    return [path hasSuffix:@"/server_list_ios.txt"] ||
-           [path hasSuffix:@"/notice_pc_hw.txt"];
-}
-
-static NSURL *localURLForRequestURL(NSURL *url) {
-    NSURLComponents *components = [NSURLComponents componentsWithURL:url resolvingAgainstBaseURL:NO];
-    components.scheme = @"http";
-    components.host = customIP;
-    components.port = @(customHTTPPort);
-    return components.URL;
+static BOOL isExternalIPv4(struct in_addr addr) {
+    uint32_t ip = ntohl(addr.s_addr);
+    if (ip == 0) return NO;                            // 0.0.0.0
+    if ((ip >> 24) == 127) return NO;                  // 127.0.0.0/8
+    if ((ip >> 16) == ((192 << 8) | 168)) return NO;   // 192.168.0.0/16
+    if ((ip >> 24) == 10) return NO;                   // 10.0.0.0/8
+    if ((ip >> 20) == ((172 << 4) | 1)) return NO;     // 172.16.0.0/12
+    if ((ip >> 16) == ((169 << 8) | 254)) return NO;   // 169.254.0.0/16
+    return YES;
 }
 
 // ១. Hook getaddrinfo (DNS)
@@ -86,16 +64,42 @@ int my_connect(int socket, const struct sockaddr *address, socklen_t address_len
     if (address && address->sa_family == AF_INET) {
         struct sockaddr_in *addr_in = (struct sockaddr_in *)address;
         int port = ntohs(addr_in->sin_port);
-        int targetPort = localPortForLegacyGamePort(port);
-        if (targetPort && isLegacyLoginAddress(addr_in->sin_addr)) {
+
+        // The client's Pharos fallback explicitly connects to https://127.0.0.1:443/pl/h45na_hc
+        // after its external BGP probe fails. From the phone, 127.0.0.1 is the phone itself;
+        // forward only this known fallback socket to the emulator's HTTPS listener. The server
+        // certificate includes 127.0.0.1 as an IP SAN, and WebStub already answers /pl/h45na_hc.
+        if (port == 443 && ntohl(addr_in->sin_addr.s_addr) == INADDR_LOOPBACK) {
+            struct sockaddr_in new_addr = *addr_in;
+            if (inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr) == 1) {
+                sendLogToServer(@"BGP_FALLBACK", [NSString stringWithFormat:
+                    @"127.0.0.1:443 -> %@:443", customIP]);
+                return orig_connect(socket, (const struct sockaddr *)&new_addr, sizeof(new_addr));
+            }
+        }
+
+        // The game's server-list script uses this literal HTTPS IP rather than
+        // a game hostname, so the NSURLSession URL rewrite above cannot see it.
+        // Forward only this observed endpoint to the emulator's TLS WebStub.
+        if (port == 443 && addr_in->sin_addr.s_addr == inet_addr("172.65.54.209")) {
+            struct sockaddr_in new_addr = *addr_in;
+            if (inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr) == 1) {
+                sendLogToServer(@"NOTICE_HTTPS", [NSString stringWithFormat:
+                    @"172.65.54.209:443 -> %@:443", customIP]);
+                return orig_connect(socket, (const struct sockaddr *)&new_addr, sizeof(new_addr));
+            }
+        }
+        
+        if (port != 53 && port != 80 && port != 443 && isExternalIPv4(addr_in->sin_addr)) {
             char origIP[INET_ADDRSTRLEN] = {0};
             inet_ntop(AF_INET, &addr_in->sin_addr, origIP, sizeof(origIP));
             
             struct sockaddr_in new_addr = *addr_in;
             inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr);
+            int targetPort = (port == 20015) ? 20015 : customUDPPort;
             new_addr.sin_port = htons(targetPort);
             
-            sendLogToServer(@"CONNECT", [NSString stringWithFormat:@"%s:%d -> local:%d", origIP, port, targetPort]);
+            sendLogToServer(@"CONNECT", [NSString stringWithFormat:@"%s:%d -> port %d", origIP, port, targetPort]);
             return orig_connect(socket, (const struct sockaddr *)&new_addr, sizeof(new_addr));
         }
     }
@@ -108,19 +112,20 @@ ssize_t my_sendto(int socket, const void *buffer, size_t length, int flags, cons
     if (dest_addr && dest_addr->sa_family == AF_INET) {
         struct sockaddr_in *addr_in = (struct sockaddr_in *)dest_addr;
         int port = ntohs(addr_in->sin_port);
-        int targetPort = localPortForLegacyGamePort(port);
-        if (targetPort && isLegacyLoginAddress(addr_in->sin_addr)) {
+        
+        if (port != 53 && port != 80 && port != 443 && isExternalIPv4(addr_in->sin_addr)) {
             char origIP[INET_ADDRSTRLEN] = {0};
             inet_ntop(AF_INET, &addr_in->sin_addr, origIP, sizeof(origIP));
             
             struct sockaddr_in new_addr = *addr_in;
             inet_pton(AF_INET, [customIP UTF8String], &new_addr.sin_addr);
+            int targetPort = (port == 20015) ? 20015 : customUDPPort;
             new_addr.sin_port = htons(targetPort);
             
             static int lastLoggedPort = -1;
             if (lastLoggedPort != port) {
                 lastLoggedPort = port;
-                sendLogToServer(@"SENDTO", [NSString stringWithFormat:@"%s:%d -> local:%d", origIP, port, targetPort]);
+                sendLogToServer(@"SENDTO", [NSString stringWithFormat:@"%s:%d -> port %d", origIP, port, targetPort]);
             }
             return orig_sendto(socket, buffer, length, flags, (const struct sockaddr *)&new_addr, sizeof(new_addr));
         }
@@ -143,9 +148,12 @@ ssize_t my_sendto(int socket, const void *buffer, size_t length, int flags, cons
 }
 - (NSURLSessionDataTask *)redirect_dataTaskWithRequest:(NSURLRequest *)request completionHandler:(void (^)(NSData *data, NSURLResponse *response, NSError *error))completionHandler {
     NSURL *originalURL = request.URL;
-    if (shouldRedirectURL(originalURL)) {
+    if (originalURL && isGameDomain(originalURL.host)) {
+        NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
+        components.host = customIP;
+        if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
         NSMutableURLRequest *newRequest = [request mutableCopy];
-        newRequest.URL = localURLForRequestURL(originalURL);
+        newRequest.URL = components.URL;
         sendLogToServer(@"NSURLSession", originalURL.absoluteString);
         return [self redirect_dataTaskWithRequest:newRequest completionHandler:completionHandler];
     }
@@ -169,9 +177,12 @@ ssize_t my_sendto(int socket, const void *buffer, size_t length, int flags, cons
 - (WKNavigation *)redirect_loadRequest:(NSURLRequest *)request {
     sendLogToServer(@"WKWebView_RAW", request.URL.absoluteString);
     NSURL *originalURL = request.URL;
-    if (shouldRedirectURL(originalURL)) {
+    if (originalURL && isGameDomain(originalURL.host)) {
+        NSURLComponents *components = [NSURLComponents componentsWithURL:originalURL resolvingAgainstBaseURL:NO];
+        components.host = customIP;
+        if ([components.scheme isEqualToString:@"https"]) { components.scheme = @"http"; }
         NSMutableURLRequest *newRequest = [request mutableCopy];
-        newRequest.URL = localURLForRequestURL(originalURL);
+        newRequest.URL = components.URL;
         sendLogToServer(@"WKWebView", originalURL.absoluteString);
         return [self redirect_loadRequest:newRequest];
     }
